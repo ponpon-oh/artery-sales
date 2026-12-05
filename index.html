@@ -131,7 +131,7 @@ function lineProductFields(d,unit){
  const product=lookup(d,'products',sku.productId);
  const color=variantOptions(d,'colors').find(x=>x.code===sku.colorCode);
  const size=variantOptions(d,'sizes').find(x=>x.code===sku.sizeCode);
- return {productName:product.name,variation:productVariations(product).find(x=>x.code===sku.variationCode)?.name,
+ return {productName:product.name,variation:productVariations(product).find(x=>x.code===sku.variationCode)?.name||'',
   color:color&&color.code!=='NA'?color.name+'/'+color.code:'',
   size:size&&size.code!=='NA'?size.name:'',
   other:!sku.colorCode&&!sku.sizeCode&&sku.label?sku.label.split(' / ').filter(v=>!['カラーなし','サイズなし'].includes(v)).join(' / '):''};
