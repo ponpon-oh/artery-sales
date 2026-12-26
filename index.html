@@ -29,7 +29,7 @@
 
 .shared-key-control{display:flex;align-items:center;gap:8px}.shared-key-control>input{flex:1;min-width:0}.shared-key-control>.actions{flex-wrap:nowrap;flex-shrink:0}@media(max-width:600px){.shared-key-control{flex-wrap:wrap}.shared-key-control>input{flex-basis:100%}}
 </style></head>
-<body><aside class="sidebar"><a class="brand" href="#analysis"><span class="brand-icon">A</span><span>Artery<small>販売・在庫管理</small></span></a><div class="nav-label">WORKSPACE</div><nav id="nav" role="tablist" aria-label="メインタブ"></nav><div class="sidebar-bottom"><span class="avatar">お</span><div>おっかのワークスペース<small>販売管理アプリ 2026-12-06a</small></div></div></aside>
+<body><aside class="sidebar"><a class="brand" href="#analysis"><span class="brand-icon">A</span><span>Artery<small>販売・在庫管理</small></span></a><div class="nav-label">WORKSPACE</div><nav id="nav" role="tablist" aria-label="メインタブ"></nav><div class="sidebar-bottom"><span class="avatar">お</span><div>おっかのワークスペース<small>販売管理アプリ 2026-12-06b</small></div></div></aside>
 <main><header class="topbar"><div><span class="crumb">ワークスペース</span><span class="crumb"> / </span><strong id="pageLabel"></strong></div><div class="header-actions"><span id="syncStatus" class="status"></span></div></header><div id="modeBanner"></div><div id="view" class="content"></div><footer>Artery · 仕入れから、販売のその先まで。<span>集計基準：出荷日</span></footer></main>
 <dialog id="modal"><form id="modalForm"><div class="modal-head"><h2 id="modalTitle"></h2><button type="button" data-act="close" class="icon-btn" aria-label="閉じる">×</button></div><div id="modalBody" class="modal-body"></div><div class="modal-foot"><button type="button" data-act="close" class="btn">閉じる</button><button id="modalSave" class="btn primary" type="submit">保存する</button></div></form></dialog><div id="toast" role="status" aria-live="polite"></div><input type="file" id="jsonFile" accept=".json,application/json" hidden><input type="file" id="csvFile" accept=".csv,.tsv,text/csv" hidden>
 <script>(function(root){
@@ -99,6 +99,49 @@ function addImport(d,{name,date:dt=today(),allocations,expenses=[]}){assert(name
 function mergeImports(d,ids,name){assert(ids.length>=2,'まとめる輸入便を2件以上選択してください');const selected=d.imports.filter(b=>ids.includes(b.id));assert(selected.length===ids.length,'輸入便が見つかりません');assert(selected.every(b=>!b.finalized),'確定済み便は原価を未確定に戻してからまとめてください');const merged={id:id('imp'),name:name.trim()||'まとめ輸入便',date:selected.map(b=>b.date).sort()[0],allocations:selected.flatMap(b=>b.allocations),expenses:selected.flatMap(b=>b.expenses),finalized:false};d.imports=d.imports.filter(b=>!ids.includes(b.id));d.imports.push(merged);lots(d);return merged;}
 function addArrival(d,{lotId,qty,date:dt=today()}){date(dt);num(qty,'到着数');const lot=lots(d).find(l=>l.id===lotId);assert(lot&&qty>0&&qty<=lot.pending,'到着数を確認してください');assert(dt>=lot.date,'到着日は仕入日以降にしてください');d.arrivals.push({id:id('arr'),lotId,qty,date:dt});}
 function expenseImpact(d,importId,expense){const before=metrics(d),next=clone(d),batch=lookup(next,'imports',importId);assert(batch,'輸入便が見つかりません');assert(!batch.finalized,'確定済みです。未確定に戻してから追加してください');num(expense.amount,'共通費');batch.expenses.push({id:id('fee'),name:expense.name||'後日費用',amount:expense.amount,date:expense.date||today()});const after=metrics(next);const loss=data=>(data.adjustments||[]).filter(a=>!a.cancelled&&a.delta<0).reduce((n,a)=>n+adjustmentCost(data,a),0);return {next,inventory:after.inventory-before.inventory,cogs:after.cogs-before.cogs,profit:after.profit-before.profit,adjustmentLoss:loss(next)-loss(d)};}
+function shippingItemSnapshot(d,unit){
+ const sku=unit.single?lookup(d,'skus',unit.components[0].skuId):null;
+ const product=sku&&lookup(d,'products',sku.productId);
+ const image=product?.image||unit.image||'';
+ return {code:product?.code||unit.code,name:product?.name||unit.name,photoUrl:/^https:\/\/[^\s<>"']+$/i.test(image)?image:''};
+}
+function isIncludedShipping(line){
+ const label=String(line.shippingName||'').normalize('NFKC').replace(/\s/g,'');
+ return /^(同梱|同封)\(送料なし\)$/.test(label);
+}
+function shippingGroups(order){
+ if(!order||order.cancelled)return [];
+ if(order.mode==='shared')return [{id:'shared',lines:order.lines,shipping:order,shared:true}];
+ const carriers=order.lines.filter(line=>!isIncludedShipping(line));
+ if(carriers.length===order.lines.length){
+  return carriers.map(line=>({id:line.id,lines:[line],shipping:line,shared:false}));
+ }
+ if(carriers.length===1){
+  return [{id:carriers[0].id,lines:order.lines,shipping:carriers[0],shared:true}];
+ }
+ // A free companion has no recorded parent. Ask for packing allocation in the receiving app.
+ const parcels=carriers.reduce((sum,line)=>sum+line.parcels,0)||1;
+ return [{id:'shared',lines:order.lines,shipping:{parcels},shared:true}];
+}
+function shippingHandoff(d,order,lineId=''){
+ assert(order&&!order.cancelled,'取消済みの出荷は連携できません');
+ const groups=shippingGroups(order);
+ const group=groups.find(g=>g.id===lineId)||(groups.length===1&&!lineId?groups[0]:null);
+ assert(group,'出荷明細が見つかりません');
+ const {shipping,lines:selected,shared}=group;
+ const items=selected.map(l=>{
+  const snapshot=l.shippingItem||shippingItemSnapshot(d,lookup(d,'units',l.unitId)||{code:l.unitCode,name:l.name});
+  return {code:snapshot.code,name:snapshot.name,photoUrl:snapshot.photoUrl||'',label:l.name,salesCode:l.unitCode,quantity:l.qty,components:l.parts.map(p=>({skuCode:p.skuCode,name:p.name,quantity:p.qty}))};
+ });
+ const parcelCount=shipping.parcels;
+ assert(Number.isSafeInteger(parcelCount)&&parcelCount>0,'梱包数を確認してください');
+ assert(parcelCount<=20&&parcelCount<=items.reduce((n,item)=>n+item.quantity,0),'発送管理の荷物数は商品点数以下かつ20個以内です');
+ assert(items.length<=30&&items.every(item=>item.components.length<=30),'発送管理の明細・構成SKUは各30件までです');
+ const prefix=group.id;
+ return {version:1,source:'artery',sourceOrderId:order.id,parcelGroupId:prefix,parcelCount,
+  platform:order.channelName,method:shipping.shippingMethod||'',patternName:shipping.shippingName||'',
+  requiresPackingAssignment:parcelCount>1&&(shared||parcelCount!==items[0].quantity),items};
+}
 function makeOrder(d,input){
  const dt=date(input.date||today()),ch=lookup(d,'channels',input.channelId);assert(ch,'販路を選択してください');assert(input.lines.length,'出荷明細を入力してください');assert(['separate','shared'].includes(input.mode),'発送区分を確認してください');const allLots=lots(d,dt),reserved=new Map(),rows=[];
  for(const row of input.lines){const unit=lookup(d,'units',row.unitId);assert(unit,'販売単位を選択してください');assert(unitCatalogStatus(d,unit)!=='archived','保管済みの商品・関連セットは復帰してください');num(row.qty,'販売数');assert(row.qty>0,'販売数は1以上です');num(row.price,'販売単価');const revenue=row.qty*row.price;num(revenue,'売上金額');const parts=[];
@@ -326,11 +369,11 @@ function deleteArrival(data, arrivalId) {
  validate(next);
  return next;
 }
-const api={deleteArrival,deleteProcurementRecord,cancelOrderLine,skuDeletionInfo,deleteCatalogSku,productVariations,archiveProductInfo,archiveCatalogProduct,restoreCatalogProduct,purchaseExpenseTemplates,savePurchaseExpenseTemplate,purchaseLineGoods,purchaseAmountYen,normalizePurchaseMoney,purchaseExpenseAllocation,productSingleUnits,rawPriceOf,productPricingMode,commonPriceOf,setProductPricingMode,saveCatalogPrices,CATALOG_STATUSES,catalogStatus,unitCatalogStatus,setCatalogStatus,productDeletionInfo,deleteCatalogProduct,deleteCatalogSet,DEFAULT_COLORS,DEFAULT_SIZES,attributeCode,variantOptions,ensureCatalogCodes,nextProductCode,generatedSkuCode,registerSkuBatch,editCatalogSku,renameCatalogProduct,simpleCashflow,DEFAULT_LINE_TEMPLATE,validateLineTemplate,renderLineTemplate,profitRates,procurement,purchaseEditImpact,arrivedAt,addAdjustment,cancelAdjustment,adjustmentCost,replenishment,clone,id,today,assert,num,date,blank,allocate,fees,lookup,lineIndex,lots,rangeCost,stock,unitAvailable,priceKey,priceOf,addSku,addUnit,addPurchase,addImport,mergeImports,addArrival,expenseImpact,makeOrder,orderResult,metrics,ranking,lineMessage,validate,csvParse,importCsv,validImage,skuValue,estimateUnit,estimateProfit};if(typeof module!=='undefined')module.exports=api;root.SalesCore=api;
+const api={shippingGroups,shippingHandoff,deleteArrival,deleteProcurementRecord,cancelOrderLine,skuDeletionInfo,deleteCatalogSku,productVariations,archiveProductInfo,archiveCatalogProduct,restoreCatalogProduct,purchaseExpenseTemplates,savePurchaseExpenseTemplate,purchaseLineGoods,purchaseAmountYen,normalizePurchaseMoney,purchaseExpenseAllocation,productSingleUnits,rawPriceOf,productPricingMode,commonPriceOf,setProductPricingMode,saveCatalogPrices,CATALOG_STATUSES,catalogStatus,unitCatalogStatus,setCatalogStatus,productDeletionInfo,deleteCatalogProduct,deleteCatalogSet,DEFAULT_COLORS,DEFAULT_SIZES,attributeCode,variantOptions,ensureCatalogCodes,nextProductCode,generatedSkuCode,registerSkuBatch,editCatalogSku,renameCatalogProduct,simpleCashflow,DEFAULT_LINE_TEMPLATE,validateLineTemplate,renderLineTemplate,profitRates,procurement,purchaseEditImpact,arrivedAt,addAdjustment,cancelAdjustment,adjustmentCost,replenishment,clone,id,today,assert,num,date,blank,allocate,fees,lookup,lineIndex,lots,rangeCost,stock,unitAvailable,priceKey,priceOf,addSku,addUnit,addPurchase,addImport,mergeImports,addArrival,expenseImpact,makeOrder,orderResult,metrics,ranking,lineMessage,validate,csvParse,importCsv,validImage,skuValue,estimateUnit,estimateProfit};if(typeof module!=='undefined')module.exports=api;root.SalesCore=api;
 })(typeof window!=='undefined'?window:globalThis);
 </script><script>(function(){
 'use strict';
-const VERSION='2026-12-06a';
+const VERSION='2026-12-06b';
 const C=window.SalesCore,$=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const yen=n=>'¥'+Math.round(n).toLocaleString('ja-JP'),count=n=>Number(n).toLocaleString('ja-JP'),key='okka_akane_v1_',month=C.today().slice(0,7);
@@ -522,8 +565,23 @@ function openCancelOrderLine(key){
   closeModal();showOrder(id);toast('出荷明細を取り消しました');
  },'この明細を取り消す');
 }
-function showOrder(id){const raw=C.lookup(db,'orders',id),o=C.orderResult(db,raw);lastMessage=C.lineMessage(db,raw);const mobile=true;showModal('出荷内容・LINE依頼文','<div class="notice '+(raw.cancelled?'danger':o.provisional?'':'success')+'">'+(raw.cancelled?'この出荷は取消済みです。':o.provisional?'原価未確定の仕入れを含みます。利益は後日更新されます。':'登録済みの出荷です。')+'</div>'+table(['販売単位','#数量','#売上','#原価','#販売利益','操作'],o.lines.map((l,i)=>'<tr><td class="text-wrap">'+esc(l.name)+'</td><td class="num">'+l.qty+'</td><td class="num">'+yen(l.revenue)+'</td><td class="num">'+yen(l.cogs)+'</td><td class="num">'+yen(l.profit)+'</td><td>'+(!raw.cancelled?btn('この明細を取り消す','cancel-order-line',id+'|'+i,'danger small'):'取消済み')+'</td></tr>'))+'<div class="calc"><strong>販売利益 '+yen(o.profit)+'</strong>手数料 '+yen(o.fee)+' / 送料 '+yen(o.shipping)+'</div><div class="block-title">LINE依頼文</div><pre class="pre">'+esc(lastMessage)+'</pre><div class="actions">'+(!raw.cancelled?btn('依頼文をコピー','copy-line','','primary')+(mobile?btn('LINEで出荷依頼','open-line'):'<span class="help-inline">PCはコピーしてLINEに貼り付けてください。</span>')+btn('出荷を取り消す','cancel-order',id,'danger'):'')+'</div>',null);}
-function openQuickOrder(){C.assert(db.units.some(u=>C.unitCatalogStatus(db,u)!=='archived')&&db.channels.length&&db.shippings.length,'商品・販路・送料を先に登録してください');showModal('数量を表で一括入力','<div class="form-grid">'+field('出荷日',input('date',C.today(),'date','required'))+field('価格区分','<select name="quickType"><option value="normal">通常価格</option><option value="sale">セール価格</option></select>')+'</div>'+table(['販売単位',...db.channels.map(c=>c.name)],db.units.filter(u=>C.unitCatalogStatus(db,u)!=='archived').map(u=>'<tr><td class="text-wrap">'+esc(u.name)+'<div class="item-code">在庫から '+C.unitAvailable(db,u)+'個・セット販売可能</div></td>'+db.channels.map(c=>'<td>'+input('quickQty','','number','min="0" step="1" class="price-input" data-unit="'+esc(u.id)+'" data-channel="'+esc(c.id)+'" aria-label="'+esc(u.name+' '+c.name)+' 数量" placeholder="0"')+'</td>').join('')+'</tr>'))+'<div class="notice info gap-top">1個・1セットずつ個別発送します。同梱・実売単価の変更は通常の出荷登録を使ってください。</div>',form=>{const fd=new FormData(form),kind=fd.get('quickType'),cells=$$('#modalBody [name=quickQty]').filter(x=>Number(x.value)>0);C.assert(cells.length,'数量を入力してください');const saved=[];change('表から出荷を一括登録',d=>{for(const ch of d.channels){const lines=cells.filter(x=>x.dataset.channel===ch.id).map(x=>{const u=C.lookup(d,'units',x.dataset.unit),p=C.priceOf(d,u.id,ch.id),s=C.lookup(d,'skus',u.components[0].skuId);C.assert(p[kind]>0,u.code+' の販売価格を先に登録してください');return {unitId:u.id,qty:Number(x.value),price:p[kind],priceType:kind,shippingId:p.shippingId||s?.shippingId||'',parcels:Number(x.value)*(u.parcels||1)};});if(lines.length)saved.push(C.makeOrder(d,{date:fd.get('date'),channelId:ch.id,mode:'separate',lines}));}});closeModal();lastMessage=saved.map(o=>C.lineMessage(db,o)).join('\n\n──────────\n\n');openLine(lastMessage);showModal('一括登録・LINE依頼文','<pre class="pre">'+esc(lastMessage)+'</pre><div class="actions">'+btn('依頼文をコピー','copy-line','','primary')+(true?btn('LINEを開く','open-line'):'')+'</div>',null);toast(saved.length+'販路の出荷を登録しました');},'まとめて登録');}
+const ARTERY_SHIPPING_URL='https://ponpon-oh.github.io/shipping-management-demo/live/';
+function shippingHandoffLinks(order){
+ if(order.cancelled)return '';
+ const groups=C.shippingGroups(order);
+ const links=groups.map((group,i)=>{
+  try{
+   const draft=C.shippingHandoff(db,order,group.id);
+   const fragment=encodeURIComponent(JSON.stringify(draft));
+   C.assert(fragment.length<=18000,'連携データが発送管理の上限を超えています');
+   const label=groups.length===1?'発送管理を開く':'発送管理を開く（'+(i+1)+'．'+esc(group.lines[0].name)+'）';
+   return '<a class="btn primary" target="_blank" rel="noopener noreferrer" href="'+esc(ARTERY_SHIPPING_URL+'#artery='+fragment)+'">'+label+'</a>';
+  }catch(error){return '<span class="notice danger">'+esc(error.message)+'</span>';}
+ }).join('');
+ return '<div class="block-title">発送管理 · '+esc(order.channelName)+' / '+esc(order.id)+'</div><div class="actions">'+links+'</div><p class="help-inline">発送管理で内容を確認して保存してください。取消は発送管理にもご連絡ください。</p>';
+}
+function showOrder(id){const raw=C.lookup(db,'orders',id),o=C.orderResult(db,raw);lastMessage=C.lineMessage(db,raw);const mobile=true;showModal('出荷内容・LINE依頼文','<div class="notice '+(raw.cancelled?'danger':o.provisional?'':'success')+'">'+(raw.cancelled?'この出荷は取消済みです。':o.provisional?'原価未確定の仕入れを含みます。利益は後日更新されます。':'登録済みの出荷です。')+'</div>'+table(['販売単位','#数量','#売上','#原価','#販売利益','操作'],o.lines.map((l,i)=>'<tr><td class="text-wrap">'+esc(l.name)+'</td><td class="num">'+l.qty+'</td><td class="num">'+yen(l.revenue)+'</td><td class="num">'+yen(l.cogs)+'</td><td class="num">'+yen(l.profit)+'</td><td>'+(!raw.cancelled?btn('この明細を取り消す','cancel-order-line',id+'|'+i,'danger small'):'取消済み')+'</td></tr>'))+'<div class="calc"><strong>販売利益 '+yen(o.profit)+'</strong>手数料 '+yen(o.fee)+' / 送料 '+yen(o.shipping)+'</div>'+shippingHandoffLinks(raw)+'<div class="block-title">LINE依頼文</div><pre class="pre">'+esc(lastMessage)+'</pre><div class="actions">'+(!raw.cancelled?btn('依頼文をコピー','copy-line','','primary')+(mobile?btn('LINEで出荷依頼','open-line'):'<span class="help-inline">PCはコピーしてLINEに貼り付けてください。</span>')+btn('出荷を取り消す','cancel-order',id,'danger'):'')+'</div>',null);}
+function openQuickOrder(){C.assert(db.units.some(u=>C.unitCatalogStatus(db,u)!=='archived')&&db.channels.length&&db.shippings.length,'商品・販路・送料を先に登録してください');showModal('数量を表で一括入力','<div class="form-grid">'+field('出荷日',input('date',C.today(),'date','required'))+field('価格区分','<select name="quickType"><option value="normal">通常価格</option><option value="sale">セール価格</option></select>')+'</div>'+table(['販売単位',...db.channels.map(c=>c.name)],db.units.filter(u=>C.unitCatalogStatus(db,u)!=='archived').map(u=>'<tr><td class="text-wrap">'+esc(u.name)+'<div class="item-code">在庫から '+C.unitAvailable(db,u)+'個・セット販売可能</div></td>'+db.channels.map(c=>'<td>'+input('quickQty','','number','min="0" step="1" class="price-input" data-unit="'+esc(u.id)+'" data-channel="'+esc(c.id)+'" aria-label="'+esc(u.name+' '+c.name)+' 数量" placeholder="0"')+'</td>').join('')+'</tr>'))+'<div class="notice info gap-top">1個・1セットずつ個別発送します。同梱・実売単価の変更は通常の出荷登録を使ってください。</div>',form=>{const fd=new FormData(form),kind=fd.get('quickType'),cells=$$('#modalBody [name=quickQty]').filter(x=>Number(x.value)>0);C.assert(cells.length,'数量を入力してください');const saved=[];change('表から出荷を一括登録',d=>{for(const ch of d.channels){const lines=cells.filter(x=>x.dataset.channel===ch.id).map(x=>{const u=C.lookup(d,'units',x.dataset.unit),p=C.priceOf(d,u.id,ch.id),s=C.lookup(d,'skus',u.components[0].skuId);C.assert(p[kind]>0,u.code+' の販売価格を先に登録してください');return {unitId:u.id,qty:Number(x.value),price:p[kind],priceType:kind,shippingId:p.shippingId||s?.shippingId||'',parcels:Number(x.value)*(u.parcels||1)};});if(lines.length)saved.push(C.makeOrder(d,{date:fd.get('date'),channelId:ch.id,mode:'separate',lines}));}});closeModal();lastMessage=saved.map(o=>C.lineMessage(db,o)).join('\n\n──────────\n\n');openLine(lastMessage);showModal('一括登録・LINE依頼文',saved.map(shippingHandoffLinks).join('')+'<pre class="pre">'+esc(lastMessage)+'</pre><div class="actions">'+btn('依頼文をコピー','copy-line','','primary')+(true?btn('LINEを開く','open-line'):'')+'</div>',null);toast(saved.length+'販路の出荷を登録しました');},'まとめて登録');}
 function openExpense(importId){const b=C.lookup(db,'imports',importId);C.assert(!b.finalized,'確定済みです。先に「確定を解除」してください');showModal('後日共通費を追加：'+b.name,'<div class="form-grid">'+field('費用名',input('name','関税','text','required list="feeNames"'))+field('金額（円）',input('amount','','number','min="1" step="1" required'))+field('請求日',input('date',C.today(),'date','required'))+'</div><datalist id="feeNames"><option value="関税"><option value="国際送料"><option value="輸入消費税"><option value="通関手数料"><option value="その他共通費"></datalist><div id="expenseImpact" class="calc">金額を入力すると影響を表示します。</div><div class="notice info gap-top">対象便の商品代金比率で配分します。販売済み分の原価と、販売した月の利益も訂正されます。請求書の税・手数料は内訳ごとに登録してください。原価に含める項目は経理方法に合わせて確認してください。</div>',form=>{const fd=new FormData(form),impact=C.expenseImpact(db,importId,{name:fd.get('name'),amount:Number(fd.get('amount')),date:fd.get('date')});C.assert(confirm('在庫評価額 '+yen(impact.inventory)+'、販売済み原価 '+yen(impact.cogs)+'、在庫減少原価 '+yen(impact.adjustmentLoss)+' を反映します。過去の利益も更新します。よろしいですか？'),'追加を取りやめました');persist(impact.next,'後日共通費を追加：'+fd.get('name'));closeModal();toast('共通費を反映しました');},'確認して反映する');$('#expenseImpact').dataset.import=importId;}
 function updateExpenseImpact(){const el=$('#expenseImpact');if(!el)return;const fd=new FormData($('#modalForm'));try{const impact=C.expenseImpact(db,el.dataset.import,{name:fd.get('name'),amount:Number(fd.get('amount')),date:fd.get('date')});el.innerHTML='在庫評価額 <b>＋'+yen(impact.inventory)+'</b><br>販売済み原価 <b>＋'+yen(impact.cogs)+'</b><br>販売済み利益 <b>'+yen(impact.profit)+'</b><br>棚卸・不良品・廃棄の減少原価 <b>＋'+yen(impact.adjustmentLoss)+'</b>';}catch(e){el.textContent=e.message;}}
 function openArrival(lotId){const l=C.lots(db).find(l=>l.id===lotId),s=C.lookup(db,'skus',l.skuId);showModal('到着を登録：'+s.code,'<div class="form-grid">'+field('到着日',input('date',C.today(),'date','required'))+field('今回の到着数（残り '+l.pending+'点）',input('qty',l.pending,'number','min="1" max="'+l.pending+'" step="1" required'))+'</div>',form=>{const fd=new FormData(form);change('到着を登録',d=>C.addArrival(d,{lotId,qty:Number(fd.get('qty')),date:fd.get('date')}));closeModal();toast('在庫に反映しました');});}
