@@ -373,7 +373,7 @@ const api={shippingGroups,shippingHandoff,deleteArrival,deleteProcurementRecord,
 })(typeof window!=='undefined'?window:globalThis);
 </script><script>(function(){
 'use strict';
-const VERSION='2026-12-26a';
+const VERSION='2027-01-01a';
 const C=window.SalesCore,$=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const yen=n=>'¥'+Math.round(n).toLocaleString('ja-JP'),count=n=>Number(n).toLocaleString('ja-JP'),key='okka_akane_v1_',month=C.today().slice(0,7);
@@ -575,23 +575,49 @@ function shippingUrl(order,group){
  C.assert(fragment.length<=18000,'連携データが発送管理の上限を超えています');
  return ARTERY_SHIPPING_URL+'#artery='+fragment;
 }
+function shippingMark(order,group){
+ return key+'opened:'+JSON.stringify([order.id,group.id,group.lines.map(l=>[l.id,l.qty])]);
+}
+function shippingStatus(opened){
+ return opened?'開く操作済み · 保存は発送管理で確認':'未操作';
+}
 function shippingHandoffLinks(order){
  if(order.cancelled)return '';
  const groups=C.shippingGroups(order);
  const links=groups.map((group,i)=>{
   const names=group.lines.map(l=>esc(l.name)+' × '+count(l.qty)).join('、');
-  const label=groups.length>1?'荷物 '+(i+1)+'　':'';
-  const item='<div style="width:100%;overflow-wrap:anywhere">'+label+names+'</div>';
+  const item='<div style="width:100%;overflow-wrap:anywhere">荷物 '+(i+1)+' · '+count(group.shipping.parcels)+'梱包　'+names+'</div>';
   try{
-   return item+'<a class="btn primary" target="_blank" rel="noopener noreferrer" data-shipping-link href="'+esc(shippingUrl(order,group))+'">発送管理を開く</a><span role="status"></span>';
+   const mark=shippingMark(order,group);
+   return item+'<a class="btn primary" target="_blank" rel="noopener noreferrer" data-shipping-link="'+esc(mark)+'" href="'+esc(shippingUrl(order,group))+'">発送管理を開く</a><span role="status">'+shippingStatus(localStorage.getItem(mark)==='1')+'</span>';
   }catch(error){return item+'<span class="notice danger">'+esc(error.message)+'</span>';}
  }).join('');
  return '<div class="block-title">発送管理 · '+esc(order.channelName)+' / '+esc(order.id)+'</div><div class="actions">'+links+'</div><p class="help-inline">発送場所・方法と商品を確認し、発送管理で「保存」を押してください。取消は発送管理にもご連絡ください。</p>';
 }
+function markShippingOpened(mark){
+ try{localStorage.setItem(mark,'1');}catch(_){}
+ for(const link of $$('[data-shipping-link]')){
+  if(link.dataset.shippingLink===mark)link.nextElementSibling.textContent=shippingStatus(true);
+ }
+}
 document.addEventListener('click',e=>{
  const link=e.target.closest('[data-shipping-link]');
- if(link)link.nextElementSibling.textContent='開く操作済み · 保存は発送管理で確認';
+ if(!link)return;
+ e.preventDefault();
+ const tab=shippingWindow();
+ if(!openShippingTab(tab,link.href))return toast('ポップアップを許可して、もう一度開いてください。出荷の再登録は不要です。');
+ markShippingOpened(link.dataset.shippingLink);
 });
+function openShippingTab(tab,url){
+ try{
+  if(tab&&!tab.closed&&tab.location.href==='about:blank'){
+   tab.location.replace(url);
+   return true;
+  }
+ }catch(_){}
+ closeWaitingTab(tab);
+ return false;
+}
 function shippingWindow(){
  try{
   const tab=window.open('about:blank','_blank');
@@ -603,32 +629,41 @@ function shippingWindow(){
   return tab;
  }catch(_){return null;}
 }
-function shippingReceipt(order,tab){
- const groups=C.shippingGroups(order);
+function ticketOrders(ticket){
+ // Also recover an unresolved single shipment created by the previous version.
+ return ticket.orders||[ticket.order];
+}
+function ticketIds(ticket){
+ return ticketOrders(ticket).map(o=>esc(o.id)).join('、');
+}
+function shipmentGroups(orders){
+ return orders.flatMap(order=>C.shippingGroups(order).map(group=>({order,group})));
+}
+function shippingReceipt(orders,tab,excluded){
+ const groups=shipmentGroups(orders);
  let opened=false;
- if(tab&&!tab.closed&&groups.length===1){
-  try{
-   if(tab.location.href==='about:blank'){
-    tab.location.replace(shippingUrl(order,groups[0]));
-    opened=true;
-   }
-  }catch(_){}
+ if(groups.length===1){
+  const {order,group}=groups[0];
+  opened=openShippingTab(tab,shippingUrl(order,group));
+  if(opened)markShippingOpened(shippingMark(order,group));
  }
  if(!opened)closeWaitingTab(tab);
  const message=opened?'発送管理で内容を確認してください。開かなければ下のボタンで開き直せます。':
   groups.length===1?'下のボタンから発送管理を開いてください。':'荷物ごとに発送管理を開いてください。';
- showModal('出荷登録済み','<div class="notice success">在庫・売上・利益を更新しました。'+message+' 再度開いても在庫は減りません。</div>'+shippingHandoffLinks(order));
+ const warning=excluded.length?'<div class="notice danger">連携対象外（未確認・取消・明細変更）　'+excluded.map(o=>esc(o.channelName)+' / '+esc(o.id)).join('、')+'。履歴で確認してください。</div>':'';
+ const summary=orders.length+'件のクラウド保存を確認しました。'+message+' 開き直しても在庫は減りません。';
+ showModal('出荷登録済み',warning+'<div class="notice success">'+summary+'</div><p>開く操作はこの端末での記録です。発送管理の保存状況は反映されません。</p>'+orders.map(shippingHandoffLinks).join(''));
 }
 function closeWaitingTab(tab){
  try{if(tab&&!tab.closed&&tab.location.href==='about:blank')tab.close();}catch(_){}
 }
 function pendingNotice(ticket,message){
- const body='<div class="notice danger">'+esc(message)+'</div><p>出荷ID　'+esc(ticket.order.id)+'</p><p>再登録せず、同じ出荷の保存結果を確認してください。</p>';
+ const body='<div class="notice danger">'+esc(message)+'</div><p>出荷ID　'+ticketIds(ticket)+'</p><p>再登録せず、同じ出荷の保存結果を確認してください。</p>';
  showModal('出荷の保存結果を確認',body+btn('登録状況を確認','shipping-check','','primary'));
 }
 function shippingSnapshot(ticket){
  const next=C.clone(db);
- next.orders.push(ticket.order);
+ next.orders.push(...ticketOrders(ticket));
  C.ensureCatalogCodes(next,db);
  C.validate(next);
  next.audit.push(ticket.audit);
@@ -667,7 +702,7 @@ async function saveShipment(ticket){
  }
  throw Error('保存確認が完了していません。');
 }
-async function submitShipping(ticket=null,retry=false){
+async function submitShipping(ticket=null,retry=false,batch=false){
  if(shippingBusy)return;
  let tab=null;
  try{
@@ -676,25 +711,28 @@ async function submitShipping(ticket=null,retry=false){
   if(!ticket){
    C.assert(!shippingPending(),'前の出荷の登録状況を確認してください');
    const next=C.clone(db);
-   const order=C.makeOrder(next,readOrderForm($('#modalForm')));
-   const groups=C.shippingGroups(order);
-   for(const group of groups)shippingUrl(order,group);
-   ticket={order,rid:C.id('request'),rev:config.rev,seq,url:config.url,
-    audit:{id:C.id('audit'),at:new Date().toISOString(),label:'出荷を登録'}};
+   const form=$('#modalForm');
+   const orders=batch?makeQuickOrders(next,form):[C.makeOrder(next,readOrderForm(form))];
+   for(const {order,group} of shipmentGroups(orders))shippingUrl(order,group);
+   ticket={orders,rid:C.id('request'),rev:config.rev,seq,url:config.url,
+    audit:{id:C.id('audit'),at:new Date().toISOString(),label:batch?'表から出荷を一括登録':'出荷を登録'}};
   }else{
    C.assert(ticket.url===config.url&&shippingPending()?.rid===ticket.rid,'接続先か登録状況が変わりました。再読み込みしてください');
   }
   shippingBusy=true;
   clearTimeout(syncTimer);
-  if(C.shippingGroups(ticket.order).length===1)tab=shippingWindow();
-  showModal('クラウド保存を確認中','<p>出荷ID　'+esc(ticket.order.id)+'</p><p>確認が終わるまで再登録しないでください。</p>');
+  const requested=ticketOrders(ticket);
+  if(shipmentGroups(requested).length===1)tab=shippingWindow();
+  showModal('クラウド保存を確認中','<p>出荷ID　'+ticketIds(ticket)+'</p><p>確認が終わるまで再登録しないでください。</p>');
   let saved;
   if(shippingPending()){
    const remote=await jsonp('load');
    C.assert(remote.ok,'登録状況を取得できませんでした');
-   const found=remote.data?.orders.find(o=>o.id===ticket.order.id);
-   if(found){
-    C.assert(found.created===ticket.order.created,'出荷IDが競合しています。履歴を確認してください');
+   const ids=new Set(requested.map(o=>o.id));
+   if(remote.data)C.validate(remote.data);
+   if(remote.data?.orders.some(o=>ids.has(o.id))){
+    C.assert(remote.rev>ticket.rev,'保存先の版を確認してください');
+    // A partial match is never resubmitted as a new batch.
     saved=remote;
    }else if(remote.rev>ticket.rev){
     localStorage.removeItem(pendingKey);
@@ -711,7 +749,7 @@ async function submitShipping(ticket=null,retry=false){
     C.assert(remote.rev===ticket.rev,'保存先の版を確認してください');
     if(!retry){
      closeWaitingTab(tab);
-     showModal('クラウドに出荷が見つかりません','<p>通信中の可能性があります。同じ出荷IDで再試行できます。</p>'+esc(ticket.order.id)+'<div class="actions">'+btn('再確認','shipping-check')+btn('同じ出荷を再試行','shipping-retry','','primary')+'</div>');
+     showModal('クラウドに出荷が見つかりません','<p>通信中の可能性があります。同じ出荷IDで再試行できます。</p>'+ticketIds(ticket)+'<div class="actions">'+btn('再確認','shipping-check')+btn('同じ出荷を再試行','shipping-retry','','primary')+'</div>');
      return;
     }
    }
@@ -719,19 +757,28 @@ async function submitShipping(ticket=null,retry=false){
   if(!saved)saved=await saveShipment(ticket);
   checkShippingBase(ticket);
   C.validate(saved.data);
-  const order=C.lookup(saved.data,'orders',ticket.order.id);
-  if(!db.orders.some(o=>o.id===order.id)){
-   localStorage.setItem(key+mode,JSON.stringify({seq:seq+1,data:saved.data}));
-   db=saved.data;
-   seq++;
+  const confirmed=[],excluded=[];
+  const byId=new Map(saved.data.orders.map(o=>[o.id,o]));
+  for(const original of requested){
+   const order=byId.get(original.id);
+   const same=order&&!order.cancelled&&order.created===original.created&&order.channelId===original.channelId&&
+    order.lines.length===original.lines.length&&order.lines.every((l,i)=>l.id===original.lines[i].id&&l.qty===original.lines[i].qty);
+   if(same)confirmed.push(order);
+   else excluded.push(original);
   }
+  localStorage.setItem(key+mode,JSON.stringify({seq:seq+1,data:saved.data}));
+  db=saved.data;
+  seq++;
   config.rev=saved.rev;
   config.dirty=false;
   cloudConfig();
   localStorage.removeItem(pendingKey);
   render();
-  if(order.cancelled)showModal('出荷取消済み','発送管理を開けません。');
-  else shippingReceipt(order,tab);
+  if(!confirmed.length){
+   showModal('連携対象なし','取消または明細変更があるため、出荷履歴を確認してください。');
+   return;
+  }
+  shippingReceipt(confirmed,tab,excluded);
   tab=null;
  }catch(error){
   if(ticket&&shippingPending())pendingNotice(ticket,error.message);
@@ -745,7 +792,27 @@ async function submitShipping(ticket=null,retry=false){
 }
 
 function showOrder(id){const raw=C.lookup(db,'orders',id),o=C.orderResult(db,raw);lastMessage=C.lineMessage(db,raw);const mobile=true;showModal('出荷内容・LINE依頼文','<div class="notice '+(raw.cancelled?'danger':o.provisional?'':'success')+'">'+(raw.cancelled?'この出荷は取消済みです。':o.provisional?'原価未確定の仕入れを含みます。利益は後日更新されます。':'登録済みの出荷です。')+'</div>'+table(['販売単位','#数量','#売上','#原価','#販売利益','操作'],o.lines.map((l,i)=>'<tr><td class="text-wrap">'+esc(l.name)+'</td><td class="num">'+l.qty+'</td><td class="num">'+yen(l.revenue)+'</td><td class="num">'+yen(l.cogs)+'</td><td class="num">'+yen(l.profit)+'</td><td>'+(!raw.cancelled?btn('この明細を取り消す','cancel-order-line',id+'|'+i,'danger small'):'取消済み')+'</td></tr>'))+'<div class="calc"><strong>販売利益 '+yen(o.profit)+'</strong>手数料 '+yen(o.fee)+' / 送料 '+yen(o.shipping)+'</div>'+shippingHandoffLinks(raw)+'<div class="block-title">LINE依頼文</div><pre class="pre">'+esc(lastMessage)+'</pre><div class="actions">'+(!raw.cancelled?btn('依頼文をコピー','copy-line','','primary')+(mobile?btn('LINEで出荷依頼','open-line'):'<span class="help-inline">PCはコピーしてLINEに貼り付けてください。</span>')+btn('出荷を取り消す','cancel-order',id,'danger'):'')+'</div>',null);}
-function openQuickOrder(){C.assert(db.units.some(u=>C.unitCatalogStatus(db,u)!=='archived')&&db.channels.length&&db.shippings.length,'商品・販路・送料を先に登録してください');showModal('数量を表で一括入力','<div class="form-grid">'+field('出荷日',input('date',C.today(),'date','required'))+field('価格区分','<select name="quickType"><option value="normal">通常価格</option><option value="sale">セール価格</option></select>')+'</div>'+table(['販売単位',...db.channels.map(c=>c.name)],db.units.filter(u=>C.unitCatalogStatus(db,u)!=='archived').map(u=>'<tr><td class="text-wrap">'+esc(u.name)+'<div class="item-code">在庫から '+C.unitAvailable(db,u)+'個・セット販売可能</div></td>'+db.channels.map(c=>'<td>'+input('quickQty','','number','min="0" step="1" class="price-input" data-unit="'+esc(u.id)+'" data-channel="'+esc(c.id)+'" aria-label="'+esc(u.name+' '+c.name)+' 数量" placeholder="0"')+'</td>').join('')+'</tr>'))+'<div class="notice info gap-top">1個・1セットずつ個別発送します。同梱・実売単価の変更は通常の出荷登録を使ってください。</div>',form=>{const fd=new FormData(form),kind=fd.get('quickType'),cells=$$('#modalBody [name=quickQty]').filter(x=>Number(x.value)>0);C.assert(cells.length,'数量を入力してください');const saved=[];change('表から出荷を一括登録',d=>{for(const ch of d.channels){const lines=cells.filter(x=>x.dataset.channel===ch.id).map(x=>{const u=C.lookup(d,'units',x.dataset.unit),p=C.priceOf(d,u.id,ch.id),s=C.lookup(d,'skus',u.components[0].skuId);C.assert(p[kind]>0,u.code+' の販売価格を先に登録してください');return {unitId:u.id,qty:Number(x.value),price:p[kind],priceType:kind,shippingId:p.shippingId||s?.shippingId||'',parcels:Number(x.value)*(u.parcels||1)};});if(lines.length)saved.push(C.makeOrder(d,{date:fd.get('date'),channelId:ch.id,mode:'separate',lines}));}});closeModal();lastMessage=saved.map(o=>C.lineMessage(db,o)).join('\n\n──────────\n\n');openLine(lastMessage);showModal('一括登録・LINE依頼文',saved.map(shippingHandoffLinks).join('')+'<pre class="pre">'+esc(lastMessage)+'</pre><div class="actions">'+btn('依頼文をコピー','copy-line','','primary')+(true?btn('LINEを開く','open-line'):'')+'</div>',null);toast(saved.length+'販路の出荷を登録しました');},'まとめて登録');}
+function makeQuickOrders(d,form){
+ const fd=new FormData(form),kind=fd.get('quickType'),cells=$$('#modalBody [name=quickQty]').filter(x=>Number(x.value)>0);
+ C.assert(cells.length,'数量を入力してください');
+ const saved=[];
+ 
+ for(const ch of d.channels){
+  const lines=cells.filter(x=>x.dataset.channel===ch.id).map(x=>{
+  const u=C.lookup(d,'units',x.dataset.unit),p=C.priceOf(d,u.id,ch.id),s=C.lookup(d,'skus',u.components[0].skuId);
+ C.assert(p[kind]>0,u.code+' の販売価格を先に登録してください');
+ return {unitId:u.id,qty:Number(x.value),price:p[kind],priceType:kind,shippingId:p.shippingId||s?.shippingId||'',parcels:Number(x.value)*(u.parcels||1)};
+ });
+ if(lines.length)saved.push(C.makeOrder(d,{date:fd.get('date'),channelId:ch.id,mode:'separate',lines}));
+ }
+ return saved;
+}
+function openQuickOrder(){C.assert(db.units.some(u=>C.unitCatalogStatus(db,u)!=='archived')&&db.channels.length&&db.shippings.length,'商品・販路・送料を先に登録してください');showModal('数量を表で一括入力','<div class="form-grid">'+field('出荷日',input('date',C.today(),'date','required'))+field('価格区分','<select name="quickType"><option value="normal">通常価格</option><option value="sale">セール価格</option></select>')+'</div>'+table(['販売単位',...db.channels.map(c=>c.name)],db.units.filter(u=>C.unitCatalogStatus(db,u)!=='archived').map(u=>'<tr><td class="text-wrap">'+esc(u.name)+'<div class="item-code">在庫から '+C.unitAvailable(db,u)+'個・セット販売可能</div></td>'+db.channels.map(c=>'<td>'+input('quickQty','','number','min="0" step="1" class="price-input" data-unit="'+esc(u.id)+'" data-channel="'+esc(c.id)+'" aria-label="'+esc(u.name+' '+c.name)+' 数量" placeholder="0"')+'</td>').join('')+'</tr>'))+'<div class="notice info gap-top">1個・1セットずつ個別発送します。同梱・実売単価の変更は通常の出荷登録を使ってください。</div>',(form,submitter)=>{
+ if(submitter?.id==='shippingSubmit')return submitShipping(null,false,true);
+ const saved=change('表から出荷を一括登録',d=>makeQuickOrders(d,form));
+ closeModal();lastMessage=saved.map(o=>C.lineMessage(db,o)).join('\n\n──────────\n\n');openLine(lastMessage);showModal('一括登録・LINE依頼文',saved.map(shippingHandoffLinks).join('')+'<pre class="pre">'+esc(lastMessage)+'</pre><div class="actions">'+btn('依頼文をコピー','copy-line','','primary')+(true?btn('LINEを開く','open-line'):'')+'</div>',null);toast(saved.length+'販路の出荷を登録しました');},'まとめて登録');
+ $('#modalSave').insertAdjacentHTML('afterend','<button type="submit" id="shippingSubmit" class="btn primary">発送管理に連携</button>');
+}
 function openExpense(importId){const b=C.lookup(db,'imports',importId);C.assert(!b.finalized,'確定済みです。先に「確定を解除」してください');showModal('後日共通費を追加：'+b.name,'<div class="form-grid">'+field('費用名',input('name','関税','text','required list="feeNames"'))+field('金額（円）',input('amount','','number','min="1" step="1" required'))+field('請求日',input('date',C.today(),'date','required'))+'</div><datalist id="feeNames"><option value="関税"><option value="国際送料"><option value="輸入消費税"><option value="通関手数料"><option value="その他共通費"></datalist><div id="expenseImpact" class="calc">金額を入力すると影響を表示します。</div><div class="notice info gap-top">対象便の商品代金比率で配分します。販売済み分の原価と、販売した月の利益も訂正されます。請求書の税・手数料は内訳ごとに登録してください。原価に含める項目は経理方法に合わせて確認してください。</div>',form=>{const fd=new FormData(form),impact=C.expenseImpact(db,importId,{name:fd.get('name'),amount:Number(fd.get('amount')),date:fd.get('date')});C.assert(confirm('在庫評価額 '+yen(impact.inventory)+'、販売済み原価 '+yen(impact.cogs)+'、在庫減少原価 '+yen(impact.adjustmentLoss)+' を反映します。過去の利益も更新します。よろしいですか？'),'追加を取りやめました');persist(impact.next,'後日共通費を追加：'+fd.get('name'));closeModal();toast('共通費を反映しました');},'確認して反映する');$('#expenseImpact').dataset.import=importId;}
 function updateExpenseImpact(){const el=$('#expenseImpact');if(!el)return;const fd=new FormData($('#modalForm'));try{const impact=C.expenseImpact(db,el.dataset.import,{name:fd.get('name'),amount:Number(fd.get('amount')),date:fd.get('date')});el.innerHTML='在庫評価額 <b>＋'+yen(impact.inventory)+'</b><br>販売済み原価 <b>＋'+yen(impact.cogs)+'</b><br>販売済み利益 <b>'+yen(impact.profit)+'</b><br>棚卸・不良品・廃棄の減少原価 <b>＋'+yen(impact.adjustmentLoss)+'</b>';}catch(e){el.textContent=e.message;}}
 function openArrival(lotId){const l=C.lots(db).find(l=>l.id===lotId),s=C.lookup(db,'skus',l.skuId);showModal('到着を登録：'+s.code,'<div class="form-grid">'+field('到着日',input('date',C.today(),'date','required'))+field('今回の到着数（残り '+l.pending+'点）',input('qty',l.pending,'number','min="1" max="'+l.pending+'" step="1" required'))+'</div>',form=>{const fd=new FormData(form);change('到着を登録',d=>C.addArrival(d,{lotId,qty:Number(fd.get('qty')),date:fd.get('date')}));closeModal();toast('在庫に反映しました');});}
